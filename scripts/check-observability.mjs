@@ -30,8 +30,14 @@ if (obs.enabled !== true) {
 if (obs.logs?.enabled !== true) {
   failures.push('wrangler.jsonc: observability.logs must exist with enabled = true');
 }
-if (obs.traces?.enabled !== true) {
-  failures.push('wrangler.jsonc: observability.traces must exist with enabled = true');
+// Errors-only fleet policy (2026-12-22, Barklee-approved; lane H cloudflare-fgh): Workers Logs on at
+// sampling 1 with invocation logs OFF, Workers Traces OFF, Issues on. Uncaught exceptions and console.*
+// are still logged; Issues detects errors without logs or traces.
+if (obs.logs?.invocation_logs !== false) {
+  failures.push('wrangler.jsonc: observability.logs.invocation_logs must be false (errors-only)');
+}
+if (obs.traces?.enabled === true) {
+  failures.push('wrangler.jsonc: observability.traces.enabled must be false (errors-only)');
 }
 
 const entry = readFileSync(new URL('../src/index.tsx', import.meta.url), 'utf8');
@@ -43,4 +49,6 @@ if (failures.length > 0) {
   console.error(failures.join('\n'));
   process.exit(1);
 }
-console.log('observability check passed: logs + traces enabled, wideEvent wired');
+console.log(
+  'observability check passed: errors-only (logs on, invocation logs + traces off), wideEvent wired',
+);
