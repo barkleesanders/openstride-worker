@@ -11,6 +11,7 @@ import {
   planCalendarStatus,
   zonedInstant,
 } from '../src/calendar';
+import { countDb, createDbCounter } from '../src/db-counter';
 import type { Bindings, Plan } from '../src/types';
 
 const { getPlan } = vi.hoisted(() => ({ getPlan: vi.fn() }));
@@ -289,5 +290,91 @@ describe('calendar scheduling and sync receipts', () => {
     expect((await planCalendarStatus(db, plan)).pending).toBe(0);
     plan.workouts[0].distanceKm = 5;
     expect((await planCalendarStatus(db, plan)).pending).toBe(1);
+  });
+});
+
+describe('bridge poll D1 round trips and freshness', () => {
+  function counted() {
+    const counter = createDbCounter();
+    return { counter, db: countDb(platform.env.DB, counter) };
+  }
+  const subscription = (planId: string) => ({ planId, enabled: true, calendarId: 'primary' });
+  const planFor = (id: string): Plan =>
+    ({
+      id,
+      config: { name: id },
+      workouts: [
+        {
+          id: `${id}-run`,
+          date: '2026-12-01',
+          status: 'planned',
+          title: 'Easy run',
+          description: 'Easy',
+          distanceKm: 5,
+          paceMaxSeconds: 360,
+        },
+      ],
+    }) as unknown as Plan;
+
+  const receipt = {
+    workoutId: 'w',
+    eventId: 'e',
+    calendarId: 'primary',
+    updatedAt: '2026-11-30T11:00:00Z',
+    status: 'synced' as const,
+  };
+
+  it('reads snapshot, settings and subscriptions with a single D1 query', async () => {
+    await database({ calendar_snapshot: snapshot(), calendar_settings: settings });
+    const { counter, db } = counted();
+    const result = await calendarBridgeState(db);
+    expect(counter).toEqual({ queries: 1, batches: 0 });
+    expect(result).toEqual({ settings, desired: [], conflicts: [], receipts: [] });
+  });
+  it('never serves a previous answer after settings, snapshot or subscriptions change', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-30T12:00:00Z'));
+    const db = await database({ calendar_snapshot: snapshot(), calendar_settings: settings });
+    expect((await calendarBridgeState(db)).settings.windowEnd).toBe('08:00');
+    await db
+      .prepare("UPDATE connection SET value=? WHERE id='calendar_settings'")
+      .bind(JSON.stringify({ ...settings, windowEnd: '09:00' }))
+      .run();
+    expect((await calendarBridgeState(db)).settings.windowEnd).toBe('09:00');
+    await db
+      .prepare("UPDATE connection SET value=? WHERE id='calendar_snapshot'")
+      .bind(
+        JSON.stringify({ ...snapshot(), syncedAt: '2026-11-30T11:00:00Z', receipts: [receipt] }),
+      )
+      .run();
+    expect((await calendarBridgeState(db)).receipts).toEqual([receipt]);
+    getPlan.mockImplementation(async (_db: unknown, id: string) => planFor(id));
+    await database({ 'calendar_plan:a': subscription('a') });
+    expect((await calendarBridgeState(db)).desired.map((d) => d.planId)).toEqual(['a']);
+    await db.prepare("DELETE FROM connection WHERE id='calendar_plan:a'").run();
+    expect((await calendarBridgeState(db)).desired).toEqual([]);
+  });
+  it('loads plans concurrently but schedules them in subscription order', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-30T12:00:00Z'));
+    let inFlight = 0;
+    let peak = 0;
+    getPlan.mockImplementation(async (_db: unknown, id: string) => {
+      peak = Math.max(peak, ++inFlight);
+      // The first plan resolves last.
+      await new Promise((resolve) => setTimeout(resolve, id === 'a' ? 30 : 1));
+      inFlight--;
+      return planFor(id);
+    });
+    const db = await database({
+      calendar_snapshot: { ...snapshot(), syncedAt: new Date().toISOString() },
+      calendar_settings: settings,
+      'calendar_plan:a': subscription('a'),
+      'calendar_plan:b': subscription('b'),
+    });
+    const { desired } = await calendarBridgeState(db);
+    expect(peak).toBe(2);
+    expect(desired.map((d) => d.planId)).toEqual(['a', 'b']);
+    expect(Date.parse(desired[1]?.start ?? '')).toBe(Date.parse(desired[0]?.end ?? ''));
   });
 });

@@ -133,10 +133,9 @@ async function write(db: D1Database, id: string, value: unknown) {
     .bind(id, JSON.stringify(value), new Date().toISOString())
     .run();
 }
-export async function calendarState(db: D1Database) {
-  const snapshot = await read(db, 'calendar_snapshot', calendarImportSchema);
+function withDefaults(snapshot: CalendarSnapshot | null, stored: CalendarSettings | null) {
   const primary = snapshot?.calendars.find((c) => c.primary);
-  const settings = (await read(db, 'calendar_settings', calendarSettingsSchema)) ?? {
+  const settings = stored ?? {
     readCalendarIds: primary ? [primary.id] : [],
     writeCalendarId: null,
     timeZone: primary?.timeZone ?? 'America/Los_Angeles',
@@ -144,6 +143,34 @@ export async function calendarState(db: D1Database) {
     windowEnd: '21:00',
   };
   return { settings, snapshot };
+}
+export async function calendarState(db: D1Database) {
+  const [snapshot, stored] = await Promise.all([
+    read(db, 'calendar_snapshot', calendarImportSchema),
+    read(db, 'calendar_settings', calendarSettingsSchema),
+  ]);
+  return withDefaults(snapshot, stored);
+}
+/**
+ * Everything the bridge poll needs from `connection`, in one D1 round trip.
+ * Deliberately uncached: every poll reads the current rows.
+ */
+async function bridgeRows(db: D1Database) {
+  const { results } = await db
+    .prepare(
+      "SELECT id,value FROM connection WHERE id IN ('calendar_snapshot','calendar_settings') UNION ALL SELECT id,value FROM (SELECT id,value FROM connection WHERE id LIKE 'calendar_plan:%' LIMIT 100)",
+    )
+    .all<{ id: string; value: string }>();
+  let snapshot: CalendarSnapshot | null = null;
+  let stored: CalendarSettings | null = null;
+  const subscriptions: Array<z.infer<typeof subscriptionSchema>> = [];
+  for (const row of results) {
+    const value = JSON.parse(row.value);
+    if (row.id === 'calendar_snapshot') snapshot = calendarImportSchema.parse(value);
+    else if (row.id === 'calendar_settings') stored = calendarSettingsSchema.parse(value);
+    else subscriptions.push(subscriptionSchema.parse(value));
+  }
+  return { ...withDefaults(snapshot, stored), subscriptions };
 }
 export async function importCalendar(db: D1Database, input: unknown) {
   const snapshot = calendarImportSchema.parse(input);
@@ -357,8 +384,13 @@ export function workoutMinutes(workout: Workout): number {
   );
 }
 export async function calendarBridgeState(db: D1Database) {
-  const { settings, snapshot } = await calendarState(db);
-  const subscriptions = await listSubscriptions(db);
+  const { settings, snapshot, subscriptions } = await bridgeRows(db);
+  const plans = await Promise.all(
+    subscriptions.map(async (subscription) => ({
+      subscription,
+      plan: await getPlan(db, subscription.planId),
+    })),
+  );
   const desired: DesiredEvent[] = [];
   const conflicts: Array<{ planId: string; workoutId: string; date: string }> = [];
   const occupied: Array<{ start: number; end: number }> = [];
@@ -371,8 +403,8 @@ export async function calendarBridgeState(db: D1Database) {
     new Date(),
   );
   const roundedNow = Math.ceil(Date.now() / 300000) * 300000;
-  for (const subscription of subscriptions) {
-    const plan = await getPlan(db, subscription.planId);
+  // Scheduling stays sequential in subscription order: each run occupies its slot.
+  for (const { subscription, plan } of plans) {
     for (const workout of plan.workouts) {
       const id = await eventId(workout.id);
       const previous = snapshot?.receipts.find(

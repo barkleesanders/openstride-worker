@@ -5,6 +5,9 @@
   "main": "src/index.tsx",
   "compatibility_date": "2026-09-10",
   "workers_dev": false,
+  // Run next to the D1 primary (western North America) so each query is a local
+  // round trip, not an ocean crossing. Change this if your database lives elsewhere.
+  "placement": { "region": "aws:us-west-1" },
   "preview_urls": false,
   "routes": [
     {
